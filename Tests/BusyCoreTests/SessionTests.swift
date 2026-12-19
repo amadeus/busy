@@ -72,3 +72,37 @@ final class SessionTests: XCTestCase {
         XCTAssertEqual(try JSONDecoder().decode(BusyRequest.self, from: JSONEncoder().encode(request)), request)
     }
 }
+
+extension SessionTests {
+    func testStatusSurvivesMissingSampleWithoutResettingSession() throws {
+        var session = BusySession()
+        var samples = [BatteryState(percent: nil, onBattery: true), BatteryState(percent: 93, onBattery: true)]
+        let reader = BatteryReader(sample: { samples.removeFirst() }, clock: { 1 })
+        let battery = reader.read()
+        try session.apply(BusyRequest(action: .status), now: 1)
+        XCTAssertEqual(battery.percent, 93)
+        XCTAssertEqual(battery.retries, 1)
+        XCTAssertNil(session.endReason(battery: battery, now: 1))
+        XCTAssertNil(session.deadline)
+    }
+
+    func testReaderNeverRetriesRealCutoffOrReusesOldLevel() {
+        let noBattery = BatteryState(percent: nil, onBattery: false, hasBattery: false)
+        var samples = [BatteryState(percent: 80, onBattery: true), noBattery, noBattery,
+                       BatteryState(percent: 20, onBattery: true)]
+        let reader = BatteryReader(sample: { samples.removeFirst() }, clock: { 0 })
+        XCTAssertEqual(reader.read().percent, 80)
+        XCTAssertEqual(BusySession().endReason(battery: reader.read(), now: 1), .batteryUnavailable)
+        XCTAssertEqual(BusySession().endReason(battery: reader.read(), now: 2), .batteryCutoff)
+        XCTAssertTrue(samples.isEmpty)
+    }
+
+    func testReaderRejectsLateHighSample() {
+        var now = 0.0
+        let reader = BatteryReader(sample: {
+            now += 0.06
+            return BatteryState(percent: now > 0.1 ? 90 : nil, onBattery: true)
+        }, clock: { now })
+        XCTAssertEqual(BusySession().endReason(battery: reader.read(), now: 1), .batteryUnavailable)
+    }
+}

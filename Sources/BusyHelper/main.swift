@@ -21,6 +21,7 @@ func run() throws {
     defer { close(lock) }
     try checkRootPath(lockPath, directory: false)
     guard flock(lock, LOCK_EX | LOCK_NB) == 0 else { throw BusyError.message("BusyHelper is already running.") }
+    let battery = BatteryReader()
     let lease = HelperLease(power: SystemPower(), journal: HelperFileJournal(directory: helperDirectory), clock: { BusyTime.now })
     try lease.recover()
     if CommandLine.arguments.count == 2 { return }
@@ -41,9 +42,9 @@ func run() throws {
             do {
                 switch request.action {
                 case .acquire:
-                    try lease.acquire(token: request.token, cutoff: request.batteryCutoff, battery: readBattery(), now: BusyTime.now)
+                    try lease.acquire(token: request.token, cutoff: request.batteryCutoff, battery: battery.read(), now: BusyTime.now, sessionID: request.sessionID)
                 case .renew:
-                    try lease.renew(token: request.token, cutoff: request.batteryCutoff, battery: readBattery(), now: BusyTime.now)
+                    try lease.renew(token: request.token, cutoff: request.batteryCutoff, battery: battery.read(), now: BusyTime.now)
                 case .release:
                     try lease.release(token: request.token)
                 }
@@ -54,7 +55,7 @@ func run() throws {
     let timer = DispatchSource.makeTimerSource(queue: state)
     timer.schedule(deadline: .now() + 1, repeating: 1)
     timer.setEventHandler {
-        do { try lease.tick(battery: readBattery(), now: BusyTime.now) }
+        do { try lease.tick(battery: battery.read(), now: BusyTime.now) }
         catch { logFailure(error) }
     }
     timer.resume()

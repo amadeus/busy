@@ -1,30 +1,15 @@
 import Foundation
 import Darwin
-import IOKit.ps
 import BusyCore
 
 final class SystemPower: HelperPowerControl {
-    func sleepDisabled() throws -> Bool {
-        let output = try pmset(["-g"])
-        guard output.contains("System-wide power settings:") else {
-            throw BusyError.message("Cannot read system sleep settings.")
-        }
-        for line in output.split(separator: "\n") {
-            let fields = line.split(whereSeparator: { $0.isWhitespace })
-            if fields.first == "SleepDisabled" {
-                guard fields.count == 2, fields[1] == "0" || fields[1] == "1" else {
-                    throw BusyError.message("Unexpected system sleep setting.")
-                }
-                return fields[1] == "1"
-            }
-        }
-        // An absent preference has the same effective behavior as zero.
-        return false
+    func sleepDisabled(until deadline: Double?) throws -> Bool {
+        try SleepSetting.isDisabled(in: pmset(["-g"], deadline: deadline))
     }
     func setSleepDisabled(_ disabled: Bool) throws {
         _ = try pmset(["disablesleep", disabled ? "1" : "0"])
     }
-    private func pmset(_ arguments: [String]) throws -> String {
+    private func pmset(_ arguments: [String], deadline: Double? = nil) throws -> String {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/pmset")
         process.arguments = arguments
@@ -35,9 +20,10 @@ final class SystemPower: HelperPowerControl {
         let done = DispatchSemaphore(value: 0)
         process.terminationHandler = { _ in done.signal() }
         try process.run()
-        if done.wait(timeout: .now() + 3) != .success {
-            kill(process.processIdentifier, SIGKILL)
-            _ = done.wait(timeout: .now() + 1)
+        let timeout = deadline.map { min(3, max(0, $0 - BusyTime.now)) } ?? 3
+        if done.wait(timeout: .now() + timeout) != .success {
+            if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+            if deadline == nil { _ = done.wait(timeout: .now() + 1) }
             throw BusyError.message("System power command timed out.")
         }
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
@@ -46,29 +32,4 @@ final class SystemPower: HelperPowerControl {
         }
         return String(decoding: data, as: UTF8.self)
     }
-}
-
-private var hasObservedBattery = false
-
-func readBattery() -> BatteryState {
-    guard let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
-          let sources = IOPSCopyPowerSourcesList(info)?.takeRetainedValue() as? [CFTypeRef] else {
-        return BatteryState(percent: nil, onBattery: true)
-    }
-    for source in sources {
-        guard let description = IOPSGetPowerSourceDescription(info, source)?.takeUnretainedValue() as? [String: Any] else {
-            return BatteryState(percent: nil, onBattery: true)
-        }
-        guard description[kIOPSTypeKey] as? String == kIOPSInternalBatteryType else { continue }
-        hasObservedBattery = true
-        let onBattery = description[kIOPSPowerSourceStateKey] as? String != kIOPSACPowerValue
-        guard let current = (description[kIOPSCurrentCapacityKey] as? NSNumber)?.doubleValue,
-              let maximum = (description[kIOPSMaxCapacityKey] as? NSNumber)?.doubleValue,
-              current.isFinite, maximum.isFinite, maximum > 0, current >= 0, current <= maximum else {
-            return BatteryState(percent: nil, onBattery: onBattery)
-        }
-        return BatteryState(percent: Int(floor(current / maximum * 100)), onBattery: onBattery)
-    }
-    if hasObservedBattery { return BatteryState(percent: nil, onBattery: true) }
-    return BatteryState(percent: nil, onBattery: false, hasBattery: false)
 }

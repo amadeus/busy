@@ -24,7 +24,7 @@ final class SleepPrevention {
 
 final class BatteryMonitor {
     private var source: CFRunLoopSource?
-    private var previouslyHadBattery = false
+    private let reader = BatteryReader()
     var onChange: (() -> Void)?
 
     init() {
@@ -36,28 +36,7 @@ final class BatteryMonitor {
         if let source { CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes) }
     }
 
-    func read() -> BatteryState {
-        guard let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
-              let sources = IOPSCopyPowerSourcesList(info)?.takeRetainedValue() as? [CFTypeRef] else {
-            // If the power service is unavailable, conservatively stop rather than
-            // silently losing the user's battery protection.
-            return BatteryState(percent: nil, onBattery: true)
-        }
-        for source in sources {
-            guard let description = IOPSGetPowerSourceDescription(info, source)?.takeUnretainedValue() as? [String: Any],
-                  description[kIOPSTypeKey] as? String == kIOPSInternalBatteryType else { continue }
-            previouslyHadBattery = true
-            let onBattery = description[kIOPSPowerSourceStateKey] as? String != kIOPSACPowerValue
-            let current = (description[kIOPSCurrentCapacityKey] as? NSNumber)?.doubleValue
-            let maximum = (description[kIOPSMaxCapacityKey] as? NSNumber)?.doubleValue
-            let percent: Int?
-            if let current, let maximum, maximum > 0, current >= 0 {
-                percent = min(100, max(0, Int(floor(current / maximum * 100))))
-            } else { percent = nil }
-            return BatteryState(percent: percent, onBattery: onBattery)
-        }
-        return BatteryState(percent: nil, onBattery: previouslyHadBattery, hasBattery: previouslyHadBattery)
-    }
+    func read() -> BatteryState { reader.read() }
 
     deinit {
         if let source { CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes) }

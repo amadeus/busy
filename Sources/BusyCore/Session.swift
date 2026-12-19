@@ -4,6 +4,7 @@ public struct BatteryState: Equatable {
     public var percent: Int?
     public var onBattery: Bool
     public var hasBattery: Bool
+    public internal(set) var retries = 0
     public init(percent: Int?, onBattery: Bool, hasBattery: Bool = true) {
         self.percent = percent
         self.onBattery = onBattery

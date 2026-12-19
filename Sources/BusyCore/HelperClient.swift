@@ -5,6 +5,7 @@ public struct HelperRequest: Codable {
     public enum Action: String, Codable { case acquire, renew, release }
     public var action: Action
     public var token: String
+    public var sessionID: UUID?
     public var batteryCutoff: Int
     public init(action: Action, token: String, batteryCutoff: Int = 20) {
         self.action = action
@@ -23,16 +24,35 @@ public enum BusyHelperClient {
     public static var isInstalled: Bool {
         FileManager.default.fileExists(atPath: "/Library/PrivilegedHelperTools/com.amadeus.Busy.helper")
     }
-    public static func acquire(token: String, batteryCutoff: Int) throws {
-        try send(HelperRequest(action: .acquire, token: token, batteryCutoff: batteryCutoff))
+    public static func acquire(token: String, batteryCutoff: Int, sessionID: UUID) throws {
+        var request = HelperRequest(action: .acquire, token: token, batteryCutoff: batteryCutoff)
+        request.sessionID = sessionID
+        try send(request)
     }
-    public static func renew(token: String, batteryCutoff: Int) throws {
-        try send(HelperRequest(action: .renew, token: token, batteryCutoff: batteryCutoff))
+    public static func renew(token: String, batteryCutoff: Int, lastRenewal: Double, log: SessionLog) throws {
+        let request = HelperRequest(action: .renew, token: token, batteryCutoff: batteryCutoff)
+        try renew(before: lastRenewal + HelperLease.lifetime, clock: { BusyTime.now }) { deadline, attempt in
+            if attempt == 1 {
+                log.record("connectionDropped", operation: "renew", cutoff: batteryCutoff, lastRenewal: lastRenewal, retries: 1)
+            }
+            try send(request, deadline: deadline)
+        }
+    }
+
+    // Only a broken connection can be retried. A helper response (including a
+    // rejection), authentication failure or malformed message is definitive.
+    static func renew(before deadline: Double, clock: () -> Double, attempt: (Double, Int) throws -> Void) throws {
+        guard clock() < deadline else { throw BusyError.message("Helper heartbeat expired.") }
+        do { try attempt(deadline, 0) }
+        catch BusyError.connectionClosed {
+            guard clock() < deadline else { throw BusyError.message("Helper heartbeat expired.") }
+            try attempt(deadline, 1)
+        }
     }
     public static func release(token: String) throws {
         try send(HelperRequest(action: .release, token: token))
     }
-    private static func send(_ request: HelperRequest) throws {
+    private static func send(_ request: HelperRequest, deadline: Double? = nil) throws {
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { throw socketError("Create helper socket") }
         defer { close(fd) }
@@ -45,8 +65,9 @@ public enum BusyHelperClient {
         guard getpeereid(fd, &uid, &gid) == 0, uid == 0 else {
             throw BusyError.message("Busy helper is not running as administrator.")
         }
+        if let deadline, BusyTime.now >= deadline { throw BusyError.message("Helper heartbeat expired.") }
         try writeMessage(request, to: fd)
-        let response = try JSONDecoder().decode(HelperResponse.self, from: helperReadMessage(fd, timeout: 15, limit: 4096))
+        let response = try JSONDecoder().decode(HelperResponse.self, from: helperReadMessage(fd, deadline: deadline ?? (BusyTime.now + 15), limit: 4096))
         if let error = response.error { throw BusyError.message(error) }
     }
 }
@@ -84,7 +105,7 @@ public final class HelperServer {
                     var gid: gid_t = 0
                     guard getpeereid(client, &uid, &gid) == 0, uid == authorizedUID else { return }
                     do {
-                        let data = try helperReadMessage(client, timeout: 2, limit: 1024)
+                        let data = try helperReadMessage(client, deadline: BusyTime.now + 2, limit: 1024)
                         let request = try JSONDecoder().decode(HelperRequest.self, from: data)
                         try writeMessage(handler(request), to: client)
                     } catch {
@@ -100,8 +121,7 @@ public final class HelperServer {
     deinit { source?.cancel() }
 }
 
-private func helperReadMessage(_ fd: Int32, timeout: Double, limit: Int) throws -> Data {
-    let deadline = BusyTime.now + timeout
+private func helperReadMessage(_ fd: Int32, deadline: Double, limit: Int) throws -> Data {
     var data = Data()
     var buffer = [UInt8](repeating: 0, count: 1024)
     while data.count < limit {
@@ -113,7 +133,8 @@ private func helperReadMessage(_ fd: Int32, timeout: Double, limit: Int) throws 
         guard result > 0 else { throw BusyError.message("Helper response timed out.") }
         let count = recv(fd, &buffer, min(buffer.count, limit - data.count), MSG_DONTWAIT)
         if count < 0 && (errno == EINTR || errno == EAGAIN) { continue }
-        guard count > 0 else { throw BusyError.message("Helper closed the connection.") }
+        if count == 0 || (count < 0 && errno == ECONNRESET) { throw BusyError.connectionClosed }
+        guard count > 0 else { throw socketError("Read helper message") }
         if let end = buffer[..<count].firstIndex(of: 10) {
             data.append(contentsOf: buffer[..<end])
             return data

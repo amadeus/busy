@@ -18,7 +18,7 @@
     <choice id="app" title="Busy app and command-line tool" description="Install Busy.app in Applications and the busy command in /usr/local/bin." selected="true" enabled="false">
         <pkg-ref id="com.amadeus.Busy.pkg.app"/>
     </choice>
-    <choice id="helper" title="Closed-lid helper (optional)" description="Keep a laptop awake with its lid closed, including on battery. Runs an administrator helper for the logged-in user. Existing helpers are updated automatically; this installer does not uninstall them." start_selected="helperInstalled()" enabled="!helperInstalled()">
+    <choice id="helper" title="Closed-lid helper (optional)" description="Keep a laptop awake with its lid closed, including on battery. Runs an administrator helper for the logged-in user. Existing helpers are updated automatically; this installer does not uninstall them." start_selected="true" enabled="!helperInstalled()">
         <pkg-ref id="com.amadeus.Busy.pkg.helper"/>
     </choice>
     <pkg-ref id="com.amadeus.Busy.pkg.app" version="@VERSION@" onConclusion="none">BusyApp.pkg</pkg-ref>

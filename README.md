@@ -30,7 +30,7 @@ Mac to sleep. macOS idle timers and other apps can still keep it awake.
 
 ## Install
 
-Download [Busy 0.1.1](Busy-0.1.1.pkg) and open the package.
+Download [Busy 0.1.2](Busy-0.1.2.pkg) and open the package.
 This build requires **Apple silicon and macOS 14 or later**.
 
 The installer adds `/Applications/Busy.app` and `/usr/local/bin/busy`.
@@ -38,14 +38,14 @@ It requires an administrator password and stops a running copy of Busy from
 Applications before updating it. It first allows a normal quit, then force-stops
 the app if it does not respond.
 
-Select **Closed-lid helper** during installation if you want to use Busy with
-the laptop lid closed. It is off by default on a fresh installation. An existing
-helper is updated automatically and keeps its authorized user; on a fresh
-installation, that user is the person logged in to the Mac.
+The **Closed-lid helper** is selected by default. On a fresh installation,
+uncheck it if you only need Busy with the lid open. The helper authorizes the
+person currently logged in to the Mac. Upgrades update an existing helper
+automatically and preserve its authorized user.
 
 After installation, open Busy from Applications or run `busy`. The installer
-does not launch it automatically. The checked-in package is a local development
-build, with an ad hoc app signature and no notarization.
+does not launch it automatically. The installer is signed with Developer ID
+and includes a stapled Apple notarization ticket.
 
 ## Command line
 
@@ -68,6 +68,18 @@ between sessions: a new launch without a duration starts unlimited.
 
 If your shell cannot find `busy`, add `/usr/local/bin` to your `PATH` or run
 `/usr/local/bin/busy` directly.
+
+## Diagnose an unexpected stop
+
+To check why a session ended, run the following in Terminal.
+
+```sh
+/usr/bin/log show --last 24h --style compact --predicate 'subsystem == "com.amadeus.Busy"'
+```
+
+Match the app and helper entries by `session`. Look for the first stop reason
+and the separate result of restoring normal sleep. A helper failure can appear
+before the app reports a failed renewal.
 
 ## Build and test
 

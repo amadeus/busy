@@ -15,6 +15,7 @@ final class BusyAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var quitting = false
     private var pendingStop = false
     private var menuIsOpen = false
+    private let log = SessionLog(component: "app")
     private let helperToken = UUID().uuidString
     private var helperActive = false
     private var helperAttempted = false
@@ -44,7 +45,7 @@ final class BusyAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             try prevention.start()
             if BusyHelperClient.isInstalled {
                 helperAttempted = true
-                try BusyHelperClient.acquire(token: helperToken, batteryCutoff: session.batteryCutoff)
+                try BusyHelperClient.acquire(token: helperToken, batteryCutoff: session.batteryCutoff, sessionID: log.id)
                 helperActive = true
                 lastHelperRenewal = BusyTime.now
             }
@@ -61,8 +62,8 @@ final class BusyAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 if self.pendingStop { self.quit() }
             })
             createMenuBarItem()
-            batteryMonitor.onChange = { [weak self] in self?.tick() }
-            let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in self?.tick() }
+            batteryMonitor.onChange = { [weak self] in self?.tick("notification") }
+            let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in self?.tick("timer") }
             RunLoop.main.add(timer, forMode: .common)
             RunLoop.main.add(timer, forMode: .modalPanel)
             RunLoop.main.add(timer, forMode: .eventTracking)
@@ -70,7 +71,7 @@ final class BusyAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             for value in [SIGTERM, SIGINT, SIGHUP] {
                 signal(value, SIG_IGN)
                 let source = DispatchSource.makeSignalSource(signal: value, queue: .main)
-                source.setEventHandler { [weak self] in self?.quit() }
+                source.setEventHandler { [weak self] in self?.quit("signal") }
                 source.resume()
                 signals.append(source)
             }
@@ -79,6 +80,7 @@ final class BusyAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             fputs("Busy: \(error.localizedDescription)\n", stderr)
             // A duplicate launch must not unlink the running app's socket.
             if instanceLock != nil {
+                recordEnd("startupFailed", operation: "launch", error: error)
                 stopKeepingAwake()
                 recordStartupError(error.localizedDescription)
                 if cliLaunchID == nil { showError(error.localizedDescription) }
@@ -112,26 +114,33 @@ final class BusyAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             battery = batteryMonitor.read()
             switch request.action {
             case .status: break
-            case .stop: pendingStop = true
+            case .stop: recordEnd("explicitStop", operation: "stop")
             case .update:
                 let previous = session
                 try session.apply(request, now: BusyTime.now)
                 if request.batteryCutoff != nil {
                     do { try settingsStore.saveBatteryCutoff(session.batteryCutoff) } catch { session = previous; throw error }
-                    renewHelperIfNeeded(force: true)
                 }
             }
-            if session.endReason(battery: battery, now: BusyTime.now) != nil { pendingStop = true }
+            if let reason = session.endReason(battery: battery, now: BusyTime.now) {
+                recordEnd(String(describing: reason), operation: request.action.rawValue)
+            } else if request.batteryCutoff != nil {
+                renewHelperIfNeeded(force: true)
+            }
             refreshMenu()
             return BusyResponse(status: currentStatus())
         } catch { return BusyResponse(error: error.localizedDescription) }
     }
 
-    private func tick() {
+    private func tick(_ operation: String) {
         guard !quitting else { return }
         if pendingStop { quit(); return }
         battery = batteryMonitor.read()
-        if session.endReason(battery: battery, now: BusyTime.now) != nil { quit(); return }
+        if let reason = session.endReason(battery: battery, now: BusyTime.now) {
+            recordEnd(String(describing: reason), operation: operation)
+            quit()
+            return
+        }
         renewHelperIfNeeded()
         refreshMenu()
     }
@@ -142,26 +151,30 @@ final class BusyAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         helperRenewalInFlight = true
         let cutoff = session.batteryCutoff
         let token = helperToken
-        helperQueue.async { [weak self] in
-            let result = Result { try BusyHelperClient.renew(token: token, batteryCutoff: cutoff) }
+        helperQueue.async { [weak self, log, lastHelperRenewal] in
+            let result = Result {
+                try BusyHelperClient.renew(token: token, batteryCutoff: cutoff, lastRenewal: lastHelperRenewal, log: log)
+                return BusyTime.now
+            }
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.helperRenewalInFlight = false
                 guard !self.quitting else { return }
                 switch result {
-                case .success:
-                    self.lastHelperRenewal = BusyTime.now
+                case .success(let receivedAt):
+                    self.lastHelperRenewal = receivedAt
                     // A setting may have changed while the previous request ran.
-                    if self.session.batteryCutoff != cutoff { self.renewHelperIfNeeded(force: true) }
+                    self.renewHelperIfNeeded(force: self.session.batteryCutoff != cutoff)
                 case .failure(let error):
                     fputs("Busy: \(error.localizedDescription)\n", stderr)
+                    self.recordEnd("renewalFailed", operation: "renew", error: error)
                     self.quit()
                 }
             }
         }
     }
 
-    @objc private func didWake() { tick() }
+    @objc private func didWake() { tick("wake") }
 
     private func createMenuBarItem() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -296,17 +309,27 @@ final class BusyAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             helperAttempted = false
             helperActive = false
             // A timed-out acquire may still have succeeded in the helper.
-            try? BusyHelperClient.release(token: helperToken)
+            do { try BusyHelperClient.release(token: helperToken) }
+            catch { log.record("releaseFailed", operation: "release", error: error) }
         }
     }
-    @objc private func quitFromMenu() { quit() }
-    private func quit() {
+    private func recordEnd(_ reason: String, operation: String, error: Error? = nil) {
+        guard !pendingStop else { return }
+        pendingStop = true
+        log.record(reason, operation: operation, battery: battery, cutoff: session.batteryCutoff,
+                   lastRenewal: helperActive ? lastHelperRenewal : nil, error: error)
+    }
+
+    @objc private func quitFromMenu() { quit("menu") }
+    private func quit(_ operation: String = "quit") {
         guard !quitting else { return }
+        recordEnd("explicitStop", operation: operation)
         quitting = true
         stopKeepingAwake()
         NSApp.terminate(nil)
     }
     func applicationWillTerminate(_ notification: Notification) {
+        if instanceLock != nil { recordEnd("terminated", operation: "applicationWillTerminate") }
         stopKeepingAwake()
         if let statusItem { NSStatusBar.system.removeStatusItem(statusItem) }
     }

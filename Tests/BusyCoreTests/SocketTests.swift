@@ -73,3 +73,37 @@ final class SocketTests: XCTestCase {
         wait(for: [finished], timeout: 5)
     }
 }
+
+extension SocketTests {
+    func testDroppedRenewalGetsOneRetryWithOriginalDeadline() throws {
+        var attempts: [Int] = []
+        try BusyHelperClient.renew(before: 12, clock: { 3 }) { deadline, attempt in
+            XCTAssertEqual(deadline, 12)
+            attempts.append(attempt)
+            if attempt == 0 { throw BusyError.connectionClosed }
+        }
+        XCTAssertEqual(attempts, [0, 1])
+        attempts.removeAll()
+        XCTAssertThrowsError(try BusyHelperClient.renew(before: 12, clock: { 3 }) { _, attempt in
+            attempts.append(attempt)
+            throw BusyError.connectionClosed
+        })
+        XCTAssertEqual(attempts, [0, 1])
+    }
+
+    func testRejectedOrExpiredRenewalIsNeverRetried() {
+        for error in [BusyError.message("rejected"), .connectionClosed] {
+            var now = 3.0
+            var attempts = 0
+            XCTAssertThrowsError(try BusyHelperClient.renew(before: 12, clock: { now }) { _, _ in
+                attempts += 1
+                if case .connectionClosed = error { now = 12 }
+                throw error
+            })
+            XCTAssertEqual(attempts, 1)
+        }
+        XCTAssertThrowsError(try BusyHelperClient.renew(before: 12, clock: { 12 }) { _, _ in
+            XCTFail("Expired heartbeat was sent")
+        })
+    }
+}
